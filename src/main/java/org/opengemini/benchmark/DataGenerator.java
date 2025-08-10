@@ -13,7 +13,6 @@ public class DataGenerator extends RichParallelSourceFunction<TestData> {
     private transient long startTime;
 
     public DataGenerator(long recordsPerSecond, int numSensors) {
-        this.recordsPerSecond = recordsPerSecond;
         this.numSensors = numSensors;
     }
 

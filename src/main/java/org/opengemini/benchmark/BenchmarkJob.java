@@ -45,7 +45,7 @@ public class BenchmarkJob {
         env.getCheckpointConfig().setMinPauseBetweenCheckpoints(5000);
         env.getCheckpointConfig().setCheckpointTimeout(60000);
         
-        // 创建数据源
+        
         DataStream<TestData> source = env
             .addSource(new DataGenerator(recordsPerSecond, numSensors))
             .name("Data Generator")

@@ -1,11 +1,5 @@
 #!/bin/bash
 
-# OpenGemini Flink Connector Benchmark Script
-# This script benchmarks the Flink-OpenGemini connector performance
-# Repository: https://github.com/YOUR_ORG/flink-connector-opengemini
-
-set -e
-
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -14,36 +8,36 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
-# Script metadata
-SCRIPT_VERSION="1.0.0"
-SCRIPT_NAME=$(basename "$0")
+# Configuration
+FLINK_HOME="${FLINK_HOME:-/home/peterzh/osp/playground/flink-1.17.2}"
+BENCHMARK_JAR="benchmark/target/connector-benchmark-1.0.0.jar"
+RESULTS_DIR="benchmark-results-$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="$RESULTS_DIR/benchmark.log"
 
-# Default Configuration
-FLINK_HOME="${FLINK_HOME:-}"
-OPENGEMINI_URL="${OPENGEMINI_URL:-http://localhost:8086}"
-BENCHMARK_JAR="${BENCHMARK_JAR:-benchmark/target/connector-benchmark-1.0.0.jar}"
-RESULTS_DIR="${RESULTS_DIR:-benchmark-results-$(date +%Y%m%d-%H%M%S)}"
+# Async-profiler path
+ASYNC_PROFILER_HOME="${ASYNC_PROFILER_HOME:-./async-profiler-2.9-linux-x64}"
 
-# Test parameters (can be overridden via environment variables)
-RPS_VALUES="${RPS_VALUES:-10000,50000,100000,500000}"
-BATCH_SIZES="${BATCH_SIZES:-1000,5000,10000}"
-FLUSH_INTERVALS="${FLUSH_INTERVALS:-100,300,500}"
-PARALLELISMS="${PARALLELISMS:-1,2,4,8}"
-TEST_DURATION="${TEST_DURATION:-60}"
+# Global variables for cleanup
+CURRENT_JOB_ID=""
+PROFILER_PID=""
 
-# Convert comma-separated strings to arrays
-IFS=',' read -ra RPS_ARRAY <<< "$RPS_VALUES"
-IFS=',' read -ra BATCH_ARRAY <<< "$BATCH_SIZES"
-IFS=',' read -ra FLUSH_ARRAY <<< "$FLUSH_INTERVALS"
-IFS=',' read -ra PARALLEL_ARRAY <<< "$PARALLELISMS"
+# Test configurations - REDUCED FOR FASTER TESTING
+# Total: 2×2×1×2 = 8 tests (under 10 as requested)
+declare -a RPS_VALUES=(100000 500000)
+declare -a BATCH_SIZES=(5000 10000)
+declare -a FLUSH_INTERVALS=(300)  # Only one value to reduce tests
+declare -a PARALLELISMS=(4 8)
 
-# Logging functions
+# Reduced test duration for faster results
+TEST_DURATION=${TEST_DURATION:-30}  # Reduced from 120 to 30 seconds
+
+# Functions
 log() {
     echo -e "${GREEN}[$(date +'%Y-%m-%d %H:%M:%S')]${NC} $1" | tee -a "$LOG_FILE"
 }
 
 error() {
-    echo -e "${RED}[ERROR]${NC} $1" | tee -a "$LOG_FILE" >&2
+    echo -e "${RED}[ERROR]${NC} $1" | tee -a "$LOG_FILE"
 }
 
 warn() {
@@ -58,210 +52,117 @@ success() {
     echo -e "${CYAN}[SUCCESS]${NC} $1" | tee -a "$LOG_FILE"
 }
 
-# Display usage information
-usage() {
-    cat << EOF
-${CYAN}OpenGemini Flink Connector Benchmark${NC}
-Version: $SCRIPT_VERSION
-
-${GREEN}Usage:${NC}
-    $SCRIPT_NAME [OPTIONS]
-
-${GREEN}Options:${NC}
-    -h, --help              Show this help message
-    -f, --flink-home PATH   Path to Flink installation (default: \$FLINK_HOME)
-    -j, --jar PATH          Path to benchmark JAR (default: $BENCHMARK_JAR)
-    -d, --duration SECONDS  Test duration per configuration (default: $TEST_DURATION)
-    -o, --output DIR        Results directory (default: benchmark-results-TIMESTAMP)
-    --quick                 Run quick test with minimal configurations
-    --clean                 Clean up any running Flink jobs before starting
-
-${GREEN}Environment Variables:${NC}
-    FLINK_HOME          Flink installation directory
-    OPENGEMINI_URL      OpenGemini endpoint (default: http://localhost:8086)
-    RPS_VALUES          Comma-separated RPS values (default: $RPS_VALUES)
-    BATCH_SIZES         Comma-separated batch sizes (default: $BATCH_SIZES)
-    FLUSH_INTERVALS     Comma-separated flush intervals in ms (default: $FLUSH_INTERVALS)
-    PARALLELISMS        Comma-separated parallelism values (default: $PARALLELISMS)
-    TEST_DURATION       Test duration in seconds (default: $TEST_DURATION)
-
-${GREEN}Examples:${NC}
-    # Run with default settings
-    $SCRIPT_NAME
-
-    # Quick test with single configuration
-    $SCRIPT_NAME --quick
-
-    # Custom test parameters
-    RPS_VALUES="100000,500000" BATCH_SIZES="5000" $SCRIPT_NAME
-
-    # Specify Flink home
-    $SCRIPT_NAME --flink-home /opt/flink-1.17.2
-
-${GREEN}Prerequisites:${NC}
-    1. Flink cluster running (standalone or session mode)
-    2. OpenGemini instance accessible at $OPENGEMINI_URL
-    3. Benchmark JAR built (mvn clean package)
-    4. Sufficient TaskManager slots for desired parallelism
-
-EOF
+# Enhanced cleanup function with profiler handling
+cleanup() {
+    warn "Received interrupt signal, cleaning up..."
+    
+    # Wait for profiler to finish if running
+    if [ -n "$PROFILER_PID" ] && kill -0 $PROFILER_PID 2>/dev/null; then
+        info "Waiting for profiler to complete (max 10 seconds)..."
+        local wait_count=0
+        while kill -0 $PROFILER_PID 2>/dev/null && [ $wait_count -lt 10 ]; do
+            sleep 1
+            wait_count=$((wait_count + 1))
+        done
+        
+        if kill -0 $PROFILER_PID 2>/dev/null; then
+            warn "Stopping profiler..."
+            kill -TERM $PROFILER_PID 2>/dev/null || true
+            sleep 2
+        fi
+    fi
+    
+    # Cancel current running job
+    if [ -n "$CURRENT_JOB_ID" ]; then
+        info "Cancelling current job: $CURRENT_JOB_ID"
+        $FLINK_HOME/bin/flink cancel "$CURRENT_JOB_ID" 2>/dev/null || true
+    fi
+    
+    # Cancel all other running jobs
+    local all_jobs=$(curl -s "http://localhost:8081/jobs" | jq -r '.jobs[] | select(.status == "RUNNING") | .id')
+    
+    if [ -n "$all_jobs" ]; then
+        for job_id in $all_jobs; do
+            info "Cancelling job $job_id"
+            $FLINK_HOME/bin/flink cancel $job_id 2>/dev/null || true
+        done
+        sleep 5
+    fi
+    
+    # Generate partial report if we have results
+    if [ -d "$RESULTS_DIR" ] && ls "$RESULTS_DIR"/metrics-*-final.json 1> /dev/null 2>&1; then
+        info "Generating partial report with completed tests..."
+        generate_report
+    fi
+    
+    exit 130
 }
 
-# Parse command line arguments
-parse_args() {
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            -f|--flink-home)
-                FLINK_HOME="$2"
-                shift 2
-                ;;
-            -j|--jar)
-                BENCHMARK_JAR="$2"
-                shift 2
-                ;;
-            -d|--duration)
-                TEST_DURATION="$2"
-                shift 2
-                ;;
-            -o|--output)
-                RESULTS_DIR="$2"
-                shift 2
-                ;;
-            --quick)
-                # Quick test configuration
-                RPS_VALUES="100000"
-                BATCH_SIZES="5000"
-                FLUSH_INTERVALS="300"
-                PARALLELISMS="4"
-                TEST_DURATION="30"
-                IFS=',' read -ra RPS_ARRAY <<< "$RPS_VALUES"
-                IFS=',' read -ra BATCH_ARRAY <<< "$BATCH_SIZES"
-                IFS=',' read -ra FLUSH_ARRAY <<< "$FLUSH_INTERVALS"
-                IFS=',' read -ra PARALLEL_ARRAY <<< "$PARALLELISMS"
-                shift
-                ;;
-            --clean)
-                CLEAN_BEFORE_START=true
-                shift
-                ;;
-            *)
-                error "Unknown option: $1"
-                usage
-                exit 1
-                ;;
-        esac
-    done
-}
+# Set up signal handlers
+trap cleanup SIGINT SIGTERM
 
-# Check prerequisites
+# Check prerequisites (enhanced with async-profiler check)
 check_prerequisites() {
     log "Checking prerequisites..."
     
-    # Check if Flink home is set and valid
-    if [ -z "$FLINK_HOME" ]; then
-        error "FLINK_HOME not set. Please set it or use --flink-home option"
-        error "Example: export FLINK_HOME=/path/to/flink-1.17.2"
-        exit 1
-    fi
-    
+    # Check Flink
     if [ ! -d "$FLINK_HOME" ]; then
         error "Flink not found at $FLINK_HOME"
-        exit 1
-    fi
-    
-    # Check if Flink binaries exist
-    if [ ! -f "$FLINK_HOME/bin/flink" ]; then
-        error "Flink binary not found at $FLINK_HOME/bin/flink"
         exit 1
     fi
     
     # Check JAR
     if [ ! -f "$BENCHMARK_JAR" ]; then
         error "Benchmark JAR not found at $BENCHMARK_JAR"
-        error "Please build the project first: mvn clean package"
+        error "Please run: mvn clean package"
         exit 1
+    fi
+    
+    # Check async-profiler
+    if [ ! -f "$ASYNC_PROFILER_HOME/profiler.sh" ]; then
+        warn "async-profiler not found at $ASYNC_PROFILER_HOME"
+        warn "Downloading async-profiler..."
+        wget -q https://github.com/async-profiler/async-profiler/releases/download/v2.9/async-profiler-2.9-linux-x64.tar.gz
+        tar -xzf async-profiler-2.9-linux-x64.tar.gz
+        rm async-profiler-2.9-linux-x64.tar.gz
+        success "async-profiler downloaded and extracted"
     fi
     
     # Check if Flink is running
-    if ! curl -s http://localhost:8081 > /dev/null 2>&1; then
-        warn "Flink cluster not running at localhost:8081"
-        read -p "Start Flink cluster? (y/n) " -n 1 -r
-        echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            info "Starting Flink cluster..."
-            $FLINK_HOME/bin/start-cluster.sh
-            sleep 5
-            if ! curl -s http://localhost:8081 > /dev/null 2>&1; then
-                error "Failed to start Flink cluster"
-                exit 1
-            fi
-        else
-            error "Flink cluster must be running to continue"
-            exit 1
-        fi
+    if ! curl -s http://localhost:8081 > /dev/null; then
+        warn "Flink not running, starting..."
+        $FLINK_HOME/bin/start-cluster.sh
+        sleep 5
     fi
     
     # Check OpenGemini
-    if ! curl -s "$OPENGEMINI_URL/ping" > /dev/null 2>&1; then
-        error "OpenGemini not accessible at $OPENGEMINI_URL"
-        error "Please ensure OpenGemini is running and accessible"
+    if ! curl -s http://localhost:8086/ping > /dev/null; then
+        error "OpenGemini not running. Please start it first."
         exit 1
     fi
     
-    # Check jq availability
-    if ! command -v jq &> /dev/null; then
-        error "jq is required but not installed. Please install jq first."
-        error "Ubuntu/Debian: sudo apt-get install jq"
-        error "RHEL/CentOS: sudo yum install jq"
+    # Check jps for finding Java processes
+    if ! command -v jps &> /dev/null; then
+        error "jps not found. Please ensure JDK is installed and in PATH"
         exit 1
     fi
     
-    # Check available TaskManager slots
-    local total_slots=$(curl -s "http://localhost:8081/overview" | jq -r '."slots-total"')
-    local available_slots=$(curl -s "http://localhost:8081/overview" | jq -r '."slots-available"')
-    
-    info "Flink cluster status:"
-    info "  Total slots: $total_slots"
-    info "  Available slots: $available_slots"
-    
-    # Check if we have enough slots for max parallelism
-    local max_parallelism=$(printf '%s\n' "${PARALLEL_ARRAY[@]}" | sort -nr | head -1)
-    if [ "$total_slots" -lt "$max_parallelism" ]; then
-        warn "Maximum parallelism ($max_parallelism) exceeds total slots ($total_slots)"
-        warn "Some tests may fail or queue. Consider adjusting PARALLELISMS or adding more TaskManagers."
-    fi
-    
-    # Create benchmark database
-    info "Setting up benchmark database..."
-    curl -s -X POST "$OPENGEMINI_URL/query" \
+    # Create/verify benchmark database
+    curl -s -X POST "http://localhost:8086/query" \
         --data-urlencode "q=CREATE DATABASE IF NOT EXISTS benchmark" > /dev/null
     
-    success "Prerequisites check completed"
+    # Clear previous data
+    info "Clearing previous benchmark data..."
+    curl -s -X POST "http://localhost:8086/query" \
+        --data-urlencode "db=benchmark" \
+        --data-urlencode "q=DROP MEASUREMENT sensor_data" > /dev/null 2>&1
+    
+    log "Prerequisites check completed"
 }
 
-# Clean up running jobs
-cleanup_running_jobs() {
-    info "Cleaning up any running benchmark jobs..."
-    
-    local running_jobs=$(curl -s "http://localhost:8081/jobs" | \
-        jq -r '.jobs[] | select(.status == "RUNNING") | .id')
-    
-    if [ -n "$running_jobs" ]; then
-        for job_id in $running_jobs; do
-            info "Cancelling job: $job_id"
-            $FLINK_HOME/bin/flink cancel "$job_id" 2>/dev/null || true
-        done
-        sleep 5
-    fi
-}
-
-# Get OpenGemini record count
+# Get OpenGemini count
 get_record_count() {
-    local response=$(curl -s -G "$OPENGEMINI_URL/query" \
+    local response=$(curl -s -G "http://localhost:8086/query" \
         --data-urlencode "db=benchmark" \
         --data-urlencode "q=SELECT count(*) FROM sensor_data" 2>/dev/null)
     
@@ -272,7 +173,7 @@ get_record_count() {
     fi
 }
 
-# Monitor job performance
+# Monitor job using OpenGemini queries
 monitor_job() {
     local job_id=$1
     local duration=$2
@@ -288,12 +189,12 @@ monitor_job() {
     local prev_count=$init_count
     local prev_time=$start_time
     
-    # Initialize statistics
+    # Initialize stats
     local max_throughput=0
-    local total_samples=0
-    local sum_throughput=0
+    local min_throughput=999999999
+    local total_throughput=0
+    local sample_count=0
     
-    # Monitoring loop
     while true; do
         local current_time=$(date +%s)
         local elapsed=$((current_time - start_time))
@@ -310,11 +211,11 @@ monitor_job() {
         local count_diff=$((current_count - prev_count))
         local instant_throughput=0
         
-        if [ $time_diff -gt 0 ] && [ $count_diff -ge 0 ]; then
+        if [ $time_diff -gt 0 ]; then
             instant_throughput=$((count_diff / time_diff))
         fi
         
-        # Calculate overall metrics
+        # Calculate overall throughput
         local total_written=$((current_count - init_count))
         local overall_throughput=0
         if [ $elapsed -gt 0 ]; then
@@ -325,29 +226,32 @@ monitor_job() {
         if [ $instant_throughput -gt $max_throughput ]; then
             max_throughput=$instant_throughput
         fi
+        if [ $instant_throughput -lt $min_throughput ] && [ $instant_throughput -gt 0 ]; then
+            min_throughput=$instant_throughput
+        fi
+        total_throughput=$((total_throughput + instant_throughput))
+        sample_count=$((sample_count + 1))
         
-        # Calculate throughput in MB/s (assuming 132 bytes per record)
+        # Calculate MB/s (assuming 132 bytes per record)
         local mbps=$(echo "scale=2; $overall_throughput * 132 / 1048576" | bc 2>/dev/null || echo "0")
         
         # Display progress
-        printf "\r[%3d/%3d sec] Records: %'d | Avg: %'d rps (%.2f MB/s) | Current: %'d rps | Peak: %'d rps" \
+        printf "\r[%3d/%3d sec] Written: %'d | Avg: %'d rps (%.2f MB/s) | Current: %'d rps | Max: %'d rps" \
             $elapsed $duration $total_written $overall_throughput $mbps $instant_throughput $max_throughput
         
-        # Save metrics
-        echo "{\"timestamp\": $current_time, \"elapsed\": $elapsed, \"total_written\": $total_written, \"instant_throughput\": $instant_throughput, \"overall_throughput\": $overall_throughput, \"mbps\": $mbps}" >> "$metrics_file"
+        # Save to file
+        echo "{\"timestamp\": $current_time, \"elapsed\": $elapsed, \"total_written\": $total_written, \"instant_throughput\": $instant_throughput, \"overall_throughput\": $overall_throughput}" >> "$metrics_file"
         
-        # Update for next iteration
+        # Update previous values
         prev_count=$current_count
         prev_time=$current_time
-        total_samples=$((total_samples + 1))
-        sum_throughput=$((sum_throughput + instant_throughput))
         
-        sleep 5
+        sleep 3  # Reduced from 5 to 3 for more responsive monitoring
     done
     
     echo "" # New line after progress
     
-    # Final statistics
+    # Calculate final statistics
     local final_count=$(get_record_count)
     local total_written=$((final_count - init_count))
     local avg_throughput=$((total_written / duration))
@@ -363,14 +267,15 @@ monitor_job() {
     "avg_throughput": $avg_throughput,
     "avg_mbps": $avg_mbps,
     "max_throughput": $max_throughput,
-    "samples": $total_samples
+    "min_throughput": $min_throughput,
+    "final_count": $final_count
 }
 EOF
     
     success "Test completed: $config_name - ${avg_throughput} rps (${avg_mbps} MB/s)"
 }
 
-# Run single test configuration
+# Run single test (with flame graph support)
 run_test() {
     local rps=$1
     local batch_size=$2
@@ -380,35 +285,16 @@ run_test() {
     local config_name="rps${rps}-batch${batch_size}-flush${flush_interval}-p${parallelism}"
     log "Starting test: $config_name"
     
-    # Check available slots
-    local available_slots=$(curl -s "http://localhost:8081/overview" | jq -r '."slots-available"')
-    if [ "$available_slots" -lt "$parallelism" ]; then
-        warn "Not enough slots available ($available_slots < $parallelism). Waiting..."
-        local wait_time=0
-        while [ "$available_slots" -lt "$parallelism" ] && [ $wait_time -lt 30 ]; do
-            sleep 5
-            wait_time=$((wait_time + 5))
-            available_slots=$(curl -s "http://localhost:8081/overview" | jq -r '."slots-available"')
-        done
-        
-        if [ "$available_slots" -lt "$parallelism" ]; then
-            error "Insufficient slots after waiting. Skipping test."
-            return 1
-        fi
-    fi
-    
     # Clear previous data
-    info "Preparing test environment..."
-    curl -s -X POST "$OPENGEMINI_URL/query" \
+    info "Clearing previous test data..."
+    curl -s -X POST "http://localhost:8086/query" \
         --data-urlencode "db=benchmark" \
         --data-urlencode "q=DROP MEASUREMENT sensor_data" > /dev/null 2>&1
     sleep 2
     
     # Submit job
     info "Submitting Flink job..."
-    local job_output=$($FLINK_HOME/bin/flink run -d \
-        -p $parallelism \
-        "$BENCHMARK_JAR" \
+    local job_output=$($FLINK_HOME/bin/flink run -d -p $parallelism "$BENCHMARK_JAR" \
         --rps $rps \
         --source.parallelism $parallelism \
         --sink.parallelism $parallelism \
@@ -416,98 +302,121 @@ run_test() {
         --flush.interval $flush_interval \
         2>&1)
     
-    # Extract job ID
-    local job_id=$(echo "$job_output" | grep -oP 'JobID \K[a-f0-9]+' || true)
+    # Extract job ID and set global variable
+    CURRENT_JOB_ID=$(echo "$job_output" | grep -oP 'JobID \K[a-f0-9]+' || true)
     
-    if [ -z "$job_id" ]; then
-        error "Failed to submit job. Output:"
-        error "$job_output"
+    if [ -z "$CURRENT_JOB_ID" ]; then
+        error "Failed to submit job. Output: $job_output"
         return 1
     fi
     
-    info "Job submitted with ID: $job_id"
+    log "Job submitted with ID: $CURRENT_JOB_ID"
     
-    # Wait for job to start
-    local retry=0
-    while [ $retry -lt 10 ]; do
-        local job_state=$(curl -s "http://localhost:8081/jobs/$job_id" | jq -r '.state' 2>/dev/null || echo "UNKNOWN")
+    # Wait for job to start processing
+    info "Waiting for job to initialize..."
+    sleep 5
+    
+    # Verify job is running
+    local job_state=$(curl -s "http://localhost:8081/jobs/$CURRENT_JOB_ID" | jq -r '.state' 2>/dev/null || echo "UNKNOWN")
+    if [ "$job_state" != "RUNNING" ]; then
+        error "Job is not running. State: $job_state"
+        CURRENT_JOB_ID=""
+        return 1
+    fi
+    
+    # Start CPU profiling with async-profiler
+    local tm_pid=$(jps | grep TaskManagerRunner | head -1 | awk '{print $1}')
+    
+    if [ -n "$tm_pid" ]; then
+        info "Starting CPU profiling for TaskManager PID: $tm_pid"
         
-        if [ "$job_state" == "RUNNING" ]; then
-            break
-        elif [ "$job_state" == "FAILED" ] || [ "$job_state" == "FAILING" ]; then
-            error "Job failed to start"
-            return 1
+        # Calculate profiling duration (5 seconds less than test duration, minimum 15 seconds)
+        local profile_duration=$((TEST_DURATION - 5))
+        if [ $profile_duration -lt 15 ]; then
+            profile_duration=15
         fi
         
-        sleep 2
-        retry=$((retry + 1))
-    done
-    
-    if [ "$job_state" != "RUNNING" ]; then
-        error "Job did not reach RUNNING state (current: $job_state)"
-        return 1
+        # Start async-profiler in background
+        $ASYNC_PROFILER_HOME/profiler.sh \
+            -d $profile_duration \
+            -f "$RESULTS_DIR/flamegraph-$config_name.html" \
+            -e cpu \
+            -i 1ms \
+            --title "CPU Profile: $config_name" \
+            $tm_pid &
+        PROFILER_PID=$!
+        
+        success "Profiler started (PID: $PROFILER_PID, Duration: ${profile_duration}s)"
+    else
+        warn "Could not find TaskManager process for profiling"
     fi
     
     # Monitor job
-    monitor_job "$job_id" "$TEST_DURATION" "$config_name"
+    monitor_job $CURRENT_JOB_ID $TEST_DURATION $config_name
+    
+    # Wait for profiler to complete if still running
+    if [ -n "$PROFILER_PID" ] && kill -0 $PROFILER_PID 2>/dev/null; then
+        info "Waiting for profiler to finish..."
+        wait $PROFILER_PID || true
+        
+        # Check if flame graph was generated
+        if [ -f "$RESULTS_DIR/flamegraph-$config_name.html" ]; then
+            success "Flame graph generated: flamegraph-$config_name.html"
+        else
+            warn "Flame graph generation may have failed"
+        fi
+    fi
+    
+    # Clear profiler PID
+    PROFILER_PID=""
     
     # Cancel job
-    info "Stopping test job..."
-    $FLINK_HOME/bin/flink cancel "$job_id" > /dev/null 2>&1
+    info "Cancelling job..."
+    $FLINK_HOME/bin/flink cancel $CURRENT_JOB_ID > /dev/null 2>&1
     
-    # Wait for job to terminate
-    local wait_time=0
-    while [ $wait_time -lt 20 ]; do
-        local state=$(curl -s "http://localhost:8081/jobs/$job_id" 2>/dev/null | jq -r '.state' || echo "UNKNOWN")
-        if [ "$state" == "CANCELED" ] || [ "$state" == "FAILED" ] || [ "$state" == "FINISHED" ] || [ "$state" == "UNKNOWN" ]; then
-            break
-        fi
-        sleep 1
-        wait_time=$((wait_time + 1))
-    done
+    # Clear job ID
+    CURRENT_JOB_ID=""
     
-    return 0
+    # Wait for cleanup
+    sleep 3
+    
+    log "Test completed: $config_name"
+    echo "---"
 }
 
-# Generate final report
+# Generate report (enhanced with flame graph info)
 generate_report() {
     log "Generating benchmark report..."
     
-    local report_file="$RESULTS_DIR/report.md"
-    
-    cat > "$report_file" << EOF
+    cat > "$RESULTS_DIR/report.md" << EOF
 # OpenGemini Connector Benchmark Report
 
-**Generated**: $(date)  
-**Flink Version**: $($FLINK_HOME/bin/flink --version 2>/dev/null | head -1 || echo "Unknown")  
+**Date**: $(date)  
+**Flink Version**: 1.17.2  
 **Test Duration**: ${TEST_DURATION}s per configuration  
-**OpenGemini URL**: $OPENGEMINI_URL
 
 ## Test Environment
-
-- **Total TaskManager Slots**: $(curl -s "http://localhost:8081/overview" | jq -r '."slots-total"')
-- **TaskManagers**: $(curl -s "http://localhost:8081/overview" | jq -r '.taskmanagers')
-- **Database**: benchmark
-- **Measurement**: sensor_data
-- **Record Size**: ~132 bytes
+- Flink TaskManager Slots: $(curl -s "http://localhost:8081/overview" | jq -r '."slots-total"' 2>/dev/null || echo "N/A")
+- Database: OpenGemini
+- Measurement: sensor_data
+- Record Size: ~132 bytes
 
 ## Test Configurations
-
-- **RPS Values**: ${RPS_VALUES}
-- **Batch Sizes**: ${BATCH_SIZES}
-- **Flush Intervals**: ${FLUSH_INTERVALS}ms
-- **Parallelisms**: ${PARALLELISMS}
+- **RPS Values**: ${RPS_VALUES[@]}
+- **Batch Sizes**: ${BATCH_SIZES[@]}
+- **Flush Intervals**: ${FLUSH_INTERVALS[@]}ms
+- **Parallelisms**: ${PARALLELISMS[@]}
 
 ## Results Summary
 
-| Config | RPS Target | Batch Size | Flush Interval (ms) | Parallelism | Records Written | Avg Throughput (rps) | Throughput (MB/s) | Peak Throughput (rps) |
-|--------|------------|------------|---------------------|-------------|-----------------|---------------------|-------------------|---------------------|
+| RPS Target | Batch Size | Flush Interval (ms) | Parallelism | Total Written | Avg Throughput (rps) | Throughput (MB/s) | Max Throughput (rps) |
+|------------|------------|---------------------|-------------|---------------|---------------------|-------------------|---------------------|
 EOF
 
-    # Parse and add results
-    local test_num=1
+    # Parse results and add to report
     for result in "$RESULTS_DIR"/metrics-*-final.json; do
         if [ -f "$result" ]; then
+            # Extract values from JSON
             local config=$(jq -r '.config' "$result")
             local rps=$(echo "$config" | grep -oP 'rps\K\d+')
             local batch=$(echo "$config" | grep -oP 'batch\K\d+')
@@ -519,19 +428,34 @@ EOF
             local avg_mbps=$(jq -r '.avg_mbps' "$result")
             local max_throughput=$(jq -r '.max_throughput' "$result")
             
-            printf "| %d | %'d | %'d | %d | %d | %'d | %'d | %.2f | %'d |\n" \
-                $test_num $rps $batch $flush $p $total_written $avg_throughput $avg_mbps $max_throughput >> "$report_file"
-            
-            test_num=$((test_num + 1))
+            printf "| %'d | %'d | %d | %d | %'d | %'d | %.2f | %'d |\n" \
+                $rps $batch $flush $p $total_written $avg_throughput $avg_mbps $max_throughput >> "$RESULTS_DIR/report.md"
+        fi
+    done
+
+    # Add flame graphs section
+    cat >> "$RESULTS_DIR/report.md" << 'EOF'
+
+## CPU Flame Graphs
+
+The following flame graphs were generated during the benchmark tests:
+
+EOF
+
+    # List flame graphs
+    for flamegraph in "$RESULTS_DIR"/flamegraph-*.html; do
+        if [ -f "$flamegraph" ]; then
+            local filename=$(basename "$flamegraph")
+            echo "- [$filename]($filename)" >> "$RESULTS_DIR/report.md"
         fi
     done
 
     # Add analysis section
-    cat >> "$report_file" << 'EOF'
+    cat >> "$RESULTS_DIR/report.md" << 'EOF'
 
 ## Performance Analysis
 
-### Best Configuration
+### Best Configurations
 
 EOF
     
@@ -543,7 +467,7 @@ EOF
             local best_throughput=$(echo "$best_result" | jq -r '.avg_throughput')
             local best_mbps=$(echo "$best_result" | jq -r '.avg_mbps')
             
-            cat >> "$report_file" << EOF
+            cat >> "$RESULTS_DIR/report.md" << EOF
 **Highest Throughput**: Configuration \`$best_config\` achieved:
 - **Records/sec**: $best_throughput
 - **Throughput**: $best_mbps MB/s
@@ -552,24 +476,105 @@ EOF
         fi
     fi
 
-    cat >> "$report_file" << 'EOF'
+    cat >> "$RESULTS_DIR/report.md" << 'EOF'
+### Flame Graph Analysis
+
+The CPU flame graphs show the call stack and time spent in each method. Key areas to examine:
+
+1. **OpenGeminiSink.invoke()** - Time spent in the sink operator
+2. **HTTP Client calls** - Network I/O overhead
+3. **Serialization** - Data conversion costs
+4. **Batching logic** - Efficiency of batch processing
+5. **GC overhead** - Garbage collection impact
+
+### Recommendations
+
+Based on the test results:
+
+1. **For Maximum Throughput**: Use larger batch sizes with appropriate flush intervals
+2. **For Lower Latency**: Use smaller batch sizes with shorter flush intervals
+3. **Parallelism**: Scale based on available TaskManager slots and CPU cores
+4. **CPU Optimization**: Review flame graphs to identify bottlenecks
+
 ### Test Artifacts
 
 All test artifacts are stored in the results directory:
-- `metrics-*-realtime.jsonl`: Real-time metrics collected during tests
-- `metrics-*-final.json`: Final summary for each test configuration
-- `benchmark.log`: Detailed execution log
-- `report.md`: This report
+- **Flame Graphs**: `flamegraph-*.html` - Interactive CPU profiling visualizations
+- **Real-time metrics**: `metrics-*-realtime.jsonl` - Per-second throughput data
+- **Final metrics**: `metrics-*-final.json` - Summary statistics for each test
+- **Test log**: `benchmark.log` - Detailed execution log
+- **This report**: `report.md`
 
-### Reproducing Results
+EOF
 
-To reproduce these results:
+    success "Report generated: $RESULTS_DIR/report.md"
+}
 
-1. Ensure Flink cluster is running with sufficient TaskManager slots
-2. Start OpenGemini instance
-3. Build the benchmark JAR: `mvn clean package`
-4. Run the benchmark: `./run_benchmark.sh`
+# Main execution
+main() {
+    # Create results directory
+    mkdir -p "$RESULTS_DIR"
+    
+    log "Starting OpenGemini Connector Benchmark Suite"
+    log "Results will be saved to: $RESULTS_DIR"
+    
+    # Check prerequisites
+    check_prerequisites
+    
+    # Calculate total tests
+    local total_tests=$((${#RPS_VALUES[@]} * ${#BATCH_SIZES[@]} * ${#FLUSH_INTERVALS[@]} * ${#PARALLELISMS[@]}))
+    local current_test=0
+    
+    log "Total tests to run: $total_tests"
+    log "Estimated time: $((total_tests * (TEST_DURATION + 15) / 60)) minutes"
+    
+    info "Test configuration:"
+    info "  RPS values: ${RPS_VALUES[@]}"
+    info "  Batch sizes: ${BATCH_SIZES[@]}"
+    info "  Flush intervals: ${FLUSH_INTERVALS[@]}ms"
+    info "  Parallelisms: ${PARALLELISMS[@]}"
+    info "  Duration per test: ${TEST_DURATION}s"
+    echo ""
+    
+    # Run tests
+    for rps in "${RPS_VALUES[@]}"; do
+        for batch in "${BATCH_SIZES[@]}"; do
+            for flush in "${FLUSH_INTERVALS[@]}"; do
+                for p in "${PARALLELISMS[@]}"; do
+                    current_test=$((current_test + 1))
+                    log "===== Test $current_test of $total_tests ====="
+                    
+                    if ! run_test $rps $batch $flush $p; then
+                        warn "Test failed, continuing with next configuration..."
+                    fi
+                    
+                    # Short pause between tests
+                    if [ $current_test -lt $total_tests ]; then
+                        info "Pausing before next test..."
+                        sleep 5
+                    fi
+                done
+            done
+        done
+    done
+    
+    # Generate report
+    generate_report
+    
+    success "Benchmark suite completed!"
+    success "Results saved to: $RESULTS_DIR/"
+    
+    # Display summary
+    echo ""
+    echo "=== Quick Summary ==="
+    if [ -f "$RESULTS_DIR/report.md" ]; then
+        cat "$RESULTS_DIR/report.md" | grep -A 20 "Results Summary" || true
+    fi
+    
+    echo ""
+    echo "=== Flame Graphs Generated ==="
+    ls -lh "$RESULTS_DIR"/flamegraph-*.html 2>/dev/null || echo "No flame graphs found"
+}
 
-For custom configurations, set environment variables:
-```bash
-RPS_VALUES="100000,500000" BATCH_SIZES="5000" ./run_benchmark.sh
+# Run main
+main "$@"

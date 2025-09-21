@@ -10,8 +10,8 @@ NC='\033[0m' # No Color
 
 # Configuration
 FLINK_HOME="${FLINK_HOME:-/home/peterzh/osp/playground/flink-1.17.2}"
-BENCHMARK_JAR="benchmark/target/connector-benchmark-1.0.0.jar"
-RESULTS_DIR="benchmark-results-$(date +%Y%m%d-%H%M%S)"
+BENCHMARK_JAR="/home/peterzh/osp/playground/benchmark/target/connector-benchmark-1.0.0.jar"
+RESULTS_DIR="/home/peterzh/osp/playground/benchmark-results-$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$RESULTS_DIR/benchmark.log"
 
 # Async-profiler path

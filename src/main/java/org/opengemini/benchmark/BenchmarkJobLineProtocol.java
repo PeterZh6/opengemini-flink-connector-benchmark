@@ -6,13 +6,11 @@ import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.opengemini.flink.sink.*;
-import io.opengemini.client.api.Point;
+import org.apache.flink.util.function.SerializableFunction;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-public class BenchmarkJob {
+public class BenchmarkJobLineProtocol {
     
     public static void main(String[] args) throws Exception {
 
@@ -52,27 +50,50 @@ public class BenchmarkJob {
             .setParallelism(sourceParallelism);
         
 
-        OpenGeminiPointConverter<TestData> converter = new OpenGeminiPointConverter<TestData>() {
+        OpenGeminiLineProtocolConverter<TestData> converter = new OpenGeminiLineProtocolConverter<TestData>() {
+            private final SimpleOpenGeminiLineProtocolConverter<TestData> protocolConverter = 
+                SimpleOpenGeminiLineProtocolConverter.<TestData>builder()
+                    .addTag("sensor_id", new SerializableFunction<TestData, String>() {
+                        @Override
+                        public String apply(TestData data) {
+                            return data.getSensorId();
+                        }
+                    })
+                    .addTag("region", new SerializableFunction<TestData, String>() {
+                        @Override
+                        public String apply(TestData data) {
+                            return data.getRegion();
+                        }
+                    })
+                    .addField("temperature", new SerializableFunction<TestData, Object>() {
+                        @Override
+                        public Object apply(TestData data) {
+                            return data.getTemperature();
+                        }
+                    })
+                    .addField("humidity", new SerializableFunction<TestData, Object>() {
+                        @Override
+                        public Object apply(TestData data) {
+                            return data.getHumidity();
+                        }
+                    })
+                    .addField("pressure", new SerializableFunction<TestData, Object>() {
+                        @Override
+                        public Object apply(TestData data) {
+                            return data.getPressure();
+                        }
+                    })
+                    .withTimestampMillis(new SerializableFunction<TestData, Long>() {
+                        @Override
+                        public Long apply(TestData data) {
+                            return data.getTimestamp();
+                        }
+                    })
+                    .build();
+
             @Override
-            public Point convert(TestData data, String measurement) {
-                Point point = new Point();
-                point.setMeasurement(measurement);
-                point.setTime(data.getTimestamp());
-                
-                // Tags
-                Map<String, String> tags = new HashMap<String, String>();
-                tags.put("sensor_id", data.getSensorId());
-                tags.put("region", data.getRegion());
-                point.setTags(tags);
-                
-                // Fields
-                Map<String, Object> fields = new HashMap<String, Object>();
-                fields.put("temperature", data.getTemperature());
-                fields.put("humidity", data.getHumidity());
-                fields.put("pressure", data.getPressure());
-                point.setFields(fields);
-                
-                return point;
+            public String convertToLineProtocol(TestData data, String measurement) {
+                return protocolConverter.convertToLineProtocol(data, measurement);
             }
         };
         
